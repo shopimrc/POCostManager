@@ -309,13 +309,14 @@ export async function action({ request, params }) {
     // Shopify has no cross-mutation transaction for inventory adjustments and cost updates.
     // Persist a one-way receipt marker before touching Shopify inventory. Any interrupted
     // receipt is held for manual reconciliation rather than being applied twice.
+    const receiptAdmin = admin || (await authenticate.admin(request)).admin;
     const receiptId = crypto.randomUUID();
-    const currentPo = shopifyStorage ? await getPoRecord(admin, "purchaseOrder", params.id) : null;
+    const currentPo = shopifyStorage ? await getPoRecord(receiptAdmin, "purchaseOrder", params.id) : null;
     if (shopifyStorage && currentPo?.receiptState?.status && currentPo.receiptState.status !== "completed") {
       return { error: "A receipt has already started for this PO. Review Shopify inventory before continuing; automatic retries are blocked to prevent double receiving." };
     }
     const po = shopifyStorage
-      ? await getPoRecord(admin, "purchaseOrder", params.id)
+      ? await getPoRecord(receiptAdmin, "purchaseOrder", params.id)
       : await prisma.purchaseOrder.findUnique({ where: { id: params.id }, include: { lines: true } });
 
     if (!po) {
@@ -339,7 +340,6 @@ export async function action({ request, params }) {
       return { error: "This PO does not have a valid Shopify location yet. Save the PO with a valid location before receiving inventory." };
     }
 
-    const { admin } = await authenticate.admin(request);
 
     if (po.status === "RECEIVED") return { error: "This purchase order has already been received." };
     const submittedByKey = new Map(lines.map((line) => [line.variantId || `${line.sku}-${line.productTitle}`, line]));
@@ -373,7 +373,7 @@ export async function action({ request, params }) {
     if (shopifyStorage) {
       // The marker is saved before the first inventory mutation; never clear it
       // automatically after a network failure or an uncertain API response.
-      await savePoRecord(admin, "purchaseOrder", {
+      await savePoRecord(receiptAdmin, "purchaseOrder", {
         ...currentPo,
         receiptState: { id: receiptId, status: "started", startedAt: new Date().toISOString() },
       });
@@ -384,7 +384,7 @@ export async function action({ request, params }) {
       if (qtyReceivingNow <= 0) continue;
       if (!line.inventoryItemGid) continue;
 
-      const adjustResponse = await admin.graphql(
+      const adjustResponse = await receiptAdmin.graphql(
         `
         mutation AdjustInventory($input: InventoryAdjustQuantitiesInput!) {
           inventoryAdjustQuantities(input: $input) {
@@ -414,12 +414,13 @@ export async function action({ request, params }) {
       );
 
       const adjustJson = await adjustResponse.json();
-      const adjustErrors = adjustJson?.data?.inventoryAdjustQuantities?.userErrors || [];
+      const adjustErrors = adjustJson?.errors || adjustJson?.data?.inventoryAdjustQuantities?.userErrors || [];
+      if (!adjustJson?.data?.inventoryAdjustQuantities && !adjustErrors.length) return { error: "Inventory response missing; receipt requires reconciliation." };
       if (adjustErrors.length) {
         return { error: `Inventory update failed for ${line.sku}: ${adjustErrors[0].message}` };
       }
 
-      const costResponse = await admin.graphql(
+      const costResponse = await receiptAdmin.graphql(
         `
         mutation UpdateInventoryItemCost($id: ID!, $input: InventoryItemInput!) {
           inventoryItemUpdate(id: $id, input: $input) {
@@ -444,14 +445,15 @@ export async function action({ request, params }) {
       );
 
       const costJson = await costResponse.json();
-      const costErrors = costJson?.data?.inventoryItemUpdate?.userErrors || [];
+      const costErrors = costJson?.errors || costJson?.data?.inventoryItemUpdate?.userErrors || [];
+      if (!costJson?.data?.inventoryItemUpdate && !costErrors.length) return { error: "Cost response missing; receipt requires reconciliation." };
       if (costErrors.length) {
         return { error: `Cost update failed for ${line.sku}: ${costErrors[0].message}` };
       }
     }
 
     if (shopifyStorage) {
-      await savePoRecord(admin, "purchaseOrder", {
+      await savePoRecord(receiptAdmin, "purchaseOrder", {
         ...currentPo,
         receiptState: { id: receiptId, status: "inventory_applied", completedAt: new Date().toISOString() },
       });
@@ -474,7 +476,7 @@ export async function action({ request, params }) {
       itemCost: Number(line.itemCost || 0),
     }));
     if (shopifyStorage) {
-      await savePoRecord(admin, "purchaseOrder", { ...po, status: nextStatus, lines: nextLines, receiptState: { id: receiptId, status: "completed", completedAt: new Date().toISOString() }, updatedAt: new Date().toISOString() });
+      await savePoRecord(receiptAdmin, "purchaseOrder", { ...po, status: nextStatus, lines: nextLines, receiptState: { id: receiptId, status: "completed", completedAt: new Date().toISOString() }, updatedAt: new Date().toISOString() });
     } else {
       await prisma.purchaseOrder.updateMany({ where: { id: params.id }, data: { status: nextStatus } });
       await prisma.purchaseOrderLine.deleteMany({ where: { purchaseOrderId: params.id } });
